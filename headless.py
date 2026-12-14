@@ -416,17 +416,26 @@ async def run_print(
         "configuration_error": 3,
     }[status]
     usage_details = None
-    if service is not None and callable(getattr(service,'get_usage_summary',None)):
-        usage_details = service.get_usage_summary(thread_id)
-        if usage_details.get('last_turn') is not None:
-            totals = {key:usage_details['cumulative'][key] for key in totals}
+    usage_warning = None
+    read_usage = getattr(service, "get_usage_summary", None)
+    if callable(read_usage):
+        try:
+            usage_details = read_usage(thread_id)
+        except (OSError, UnicodeError):
+            # Losing the optional projection must not erase the turn outcome or
+            # the usage observed in its event stream. Do not expose storage paths.
+            usage_warning = "会话累计用量无法读取；仅显示本次运行观测到的用量。"
+        else:
+            if usage_details.get("last_turn") is not None:
+                totals = {key: usage_details["cumulative"][key] for key in totals}
     payload = _safe_tree(
         {
             "session_id": thread_id,
             "status": status,
             "result": result_text,
             "usage": totals,
-            'usage_details': usage_details,
+            "usage_details": usage_details,
+            **({"usage_warning": usage_warning} if usage_warning else {}),
             "tools": tools,
             "approvals": approvals,
             "goal": (
@@ -459,6 +468,9 @@ async def run_print(
             from nailong.core.delivery import render_delivery_report
             stdout.write(render_delivery_report(payload['delivery']) + '\n')
         stdout.flush()
-    if error_text and output_format == "text":
-        stderr.write(str(_safe_tree(error_text, settings.api_key)) + "\n")
+    if output_format == "text":
+        if error_text:
+            stderr.write(str(_safe_tree(error_text, settings.api_key)) + "\n")
+        if usage_warning:
+            stderr.write(str(_safe_tree(usage_warning, settings.api_key)) + "\n")
     return exit_code
