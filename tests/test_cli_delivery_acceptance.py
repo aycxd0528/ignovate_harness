@@ -67,10 +67,12 @@ class ScriptedModel(FakeMessagesListChatModel):
 class ScriptedInput:
     """Feed real approval prompts only after observing the requested command."""
 
-    def __init__(self, test, *, approvals, verify):
+    def __init__(self, test, *, approvals, verify, first_command="继续"):
         self.test = test
         self.pending_answers = deque(approvals)
         self.verify = verify
+        self.first_command = first_command
+        self.prior = {kind: len(test.event_data(kind)) for kind in ("final", "verification")}
         self.approval_inputs = []
         self.commands = []
         self.buffer = b""
@@ -80,7 +82,7 @@ class ScriptedInput:
 
     async def wait_for(self, event_kind):
         async def poll():
-            while not self.test.event_data(event_kind):
+            while len(self.test.event_data(event_kind)) <= self.prior[event_kind]:
                 await asyncio.sleep(.01)
 
         try:
@@ -95,7 +97,7 @@ class ScriptedInput:
             return self.pending_answers.popleft()
         self.test.assertEqual(label, "> ", f"Unexpected prompt: {label}")
         if not self.commands:
-            command = "继续"
+            command = self.first_command
         elif self.verify and self.commands == ["继续"]:
             await self.wait_for("final")
             command = "/verify"
@@ -145,9 +147,8 @@ class CLIDeliveryAcceptanceTests(unittest.TestCase):
     def event_data(self, kind):
         return [row["data"] for row in self.sessions.read_events(THREAD) if row["kind"] == kind]
 
-    def operate(self, replies, approvals=(), *, verify=False):
+    def launch_cli(self, replies, scripted):
         model = ScriptedModel(responses=replies)
-        scripted = ScriptedInput(self, approvals=approvals, verify=verify)
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch("main.load_settings", return_value=self.settings), \
                 patch("agent.ChatDeepSeek", return_value=model), \
@@ -157,13 +158,28 @@ class CLIDeliveryAcceptanceTests(unittest.TestCase):
         display = stdout.getvalue() + stderr.getvalue()
         self.assertEqual(code, 0, display)
         self.assertEqual(len(scripted.pending_answers), 0, display)
-        self.assertEqual(scripted.commands, ["继续", "/verify", "/exit"] if verify else ["继续", "/exit"],
-                         display)
         self.assertEqual(model._calls, len(replies), display)
         self.assertEqual(self.test_file.read_bytes(), TESTS.encode())
+        return display
+
+    def operate(self, replies, approvals=(), *, verify=False):
+        scripted = ScriptedInput(self, approvals=approvals, verify=verify)
+        display = self.launch_cli(replies, scripted)
+        self.assertEqual(scripted.commands, ["继续", "/verify", "/exit"] if verify else ["继续", "/exit"],
+                         display)
         final = self.event_data("final")
         self.assertEqual(len(final), 1, display)
         return final[0], scripted.approval_inputs
+
+    def verify_current(self):
+        scripted = ScriptedInput(self, approvals=("y",), verify=True, first_command="/verify")
+        prior = len(self.event_data("verification"))
+        display = self.launch_cli([], scripted)
+        self.assertEqual(scripted.commands, ["/verify", "/exit"], display)
+        self.assertEqual(scripted.approval_inputs, [self.source.read_bytes()], display)
+        new_receipts = self.event_data("verification")[prior:]
+        self.assertEqual(len(new_receipts), 1, display)
+        return new_receipts[0]
 
     def tool(self, identity):
         attempts = [row for row in self.event_data("tool_end") if row["call_id"] == identity]
@@ -173,8 +189,9 @@ class CLIDeliveryAcceptanceTests(unittest.TestCase):
     def delivery(self):
         # Reopen/read the real persisted task using the same path as the CLI, not
         # model prose or mocked delivery evidence.
-        runtime = SimpleNamespace(task_store=TaskStore(self.sessions, api_key=KEY),
-                                  session_store=self.sessions, settings=self.settings)
+        reopened = ProjectSessionStore(self.project, api_key=KEY)
+        runtime = SimpleNamespace(task_store=TaskStore(reopened, api_key=KEY),
+                                  session_store=reopened, settings=self.settings)
         service = AgentService(runtime, api_key=KEY)
         return asyncio.run(service.delivery_report(THREAD))
 
@@ -217,6 +234,47 @@ class CLIDeliveryAcceptanceTests(unittest.TestCase):
         after = self.local_test()
         self.assertEqual(after.returncode, 0, after.stderr)
         self.assertIn("Ran 2 tests", after.stderr)
+
+    def test_changed_source_cannot_reuse_verified_delivery_from_persisted_state(self):
+        self.source.write_bytes(FIXED.encode())
+        original_run = self.verify_current()
+        self.assertEqual(original_run["status"], "passed")
+        original = self.delivery()
+        self.assertEqual(original["status"], "verified")
+        original_ids = {
+            item for row in original["satisfied"] for item in row["evidence_ids"]
+        }
+        self.assertTrue(original_ids)
+
+        # This is an external edit to a file in the task scope. Do not alert
+        # the running service, reset the task, or fail a test to force staleness.
+        self.source.write_bytes(FIXED.replace("a + b", "b + a").encode())
+        still_passing = self.local_test()
+        self.assertEqual(still_passing.returncode, 0, still_passing.stderr)
+        stale = self.delivery()
+        self.assertEqual(stale["status"], "unverified")
+        self.assertIn(USER_CRITERION, {row["id"] for row in stale["stale"]})
+        self.assertEqual(stale["satisfied"], [])
+        self.assertEqual(stale["task_id"], original["task_id"])
+        self.assertEqual(stale["revision"], original["revision"])
+        self.assertEqual(self.event_data("verification"), [original_run])
+        self.assertEqual(self.delivery()["status"], "unverified")
+
+        # A new approved /verify of the changed input restores delivery. The
+        # old successful verification still exists as history, not current proof.
+        replacement = self.verify_current()
+        self.assertEqual(replacement["status"], "passed")
+        self.assertNotEqual(replacement["run_id"], original_run["run_id"])
+        self.assertNotEqual(replacement["input_after"], original_run["input_after"])
+        self.assertEqual(replacement["input_before"], replacement["input_after"])
+        verified = self.delivery()
+        self.assertEqual(verified["status"], "verified")
+        self.assertEqual(verified["task_id"], original["task_id"])
+        self.assertEqual(verified["revision"], original["revision"])
+        current_ids = {item for row in verified["satisfied"] for item in row["evidence_ids"]}
+        self.assertTrue(current_ids)
+        self.assertFalse(current_ids & original_ids)
+        self.assertEqual(self.event_data("verification"), [original_run, replacement])
 
     def test_rejected_edit_is_recorded_without_starting_or_mutating_file(self):
         final, at_prompts = self.operate(
